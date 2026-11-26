@@ -1,0 +1,565 @@
+#!/usr/bin/env bash
+#ddev-generated
+#annertech-globals
+#teamwork-api
+
+## Description: Security advisory day: prepare many projects in parallel (Renovate QA or holdmybeer per Teamwork card)
+## Usage: sa-response [-j N] [--root DIR] [--dry-run] [--no-assign] [-y] <teamwork-card-url|id> [more...]
+## Example: "ddev sa-response https://projects.example.com/app/tasks/111 https://projects.example.com/app/tasks/222" \n"ddev sa-response -j 4 111 222 333" \n"ddev sa-response --dry-run 111 222"
+## Aliases: sar, sa-day
+## CanRunGlobally: true
+
+# ==============================================================================
+# sa-response (aliases: sar, sa-day)
+# ------------------------------------------------------------------------------
+# Takes the Teamwork cards made on SA day (e.g. by drupal-sa-card-maker),
+# works out which local checkout each one belongs to and runs holdmybeer in
+# all of them, a few at a time, while you do something useful.
+#
+# Global command (~/.ddev/commands/host), runs from anywhere. Each project
+# uses its own `ddev holdmybeer` from its annertech-ddev install.
+#
+#   1. Each card is looked up in Teamwork for its title and project id.
+#   2. The project id is matched against TEAMWORK_PROJECT_ID in the
+#      .ddev/.env.anner of every checkout under --root (default: the
+#      current folder if it holds projects, else its parent).
+#   3. The plan is shown (dirty trees are flagged, holdmybeer stashes them)
+#      and you confirm.
+#   4. Every card that could be read is assigned to you (added to the
+#      existing assignees, nobody is removed), unless --no-assign.
+#   5. Each project is prepared, -j at a time (default 3):
+#      - RENOVATE_DASHBOARD_ID set in .ddev/.env.anner and origin has
+#        renovate/drupal-deps: Renovate already did the update, so stash,
+#        reset renovate/drupal-deps to origin's copy, ddev start, composer
+#        install, remote-db, drush updb, drush cex. Config changed by the
+#        updates is left in the working tree for QA and commit.
+#      - otherwise holdmybeer: stash, pull the default branch, branch from
+#        the card, ddev start, remote-db, drush cex.
+#
+# A live board shows every project's current step. Each run writes logs and a
+# markdown summary (branch, config changed by cex, one-time login) to
+#   /tmp/sa-response-$USER/<timestamp>/ (gone after a reboot, on purpose)
+#
+# Card URLs/ids can be passed as arguments, or pasted when prompted (one per
+# line, or space/comma separated, empty line to finish).
+#
+# Ctrl+C stops all running jobs. A job killed mid-import leaves that project
+# with a partial database: run `ddev remote-db` there again.
+#
+# Env: TEAMWORK_API_KEY, TEAMWORK_DOMAIN, SA_RESPONSE_ROOT (same as --root)
+# Deps: jq, git, docker, ddev
+# ==============================================================================
+
+set -o pipefail
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; DIM='\033[2m'; BOLD='\033[1m'; NC='\033[0m'
+echo_red()    { echo -e "${RED}$1${NC}" >&2; }
+echo_green()  { echo -e "${GREEN}$1${NC}"; }
+echo_yellow() { echo -e "${YELLOW}$1${NC}"; }
+
+# Keeps the Teamwork API key out of process argv (not visible via `ps`).
+tw_curl() {
+  curl --config <(printf 'user = "%s:v"\n' "$TW_API_KEY") "$@"
+}
+
+# --- args ---------------------------------------------------------------------
+JOBS=3
+ROOT="${SA_RESPONSE_ROOT:-}"
+DRY_RUN=false
+ASSUME_YES=false
+ASSIGN=true
+INPUTS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -j|--jobs) JOBS="${2:-}"; shift 2 ;;
+    --root) ROOT="${2:-}"; shift 2 ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    -y|--yes) ASSUME_YES=true; shift ;;
+    --no-assign) ASSIGN=false; shift ;;
+    -h|--help) grep -E '^## (Description|Usage|Example|Aliases):' "$0" | sed 's/^## //'; exit 0 ;;
+    -*) echo_red "Unknown option: $1"; exit 1 ;;
+    *) INPUTS+=("$1"); shift ;;
+  esac
+done
+
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo_red "Error: -j needs a positive number"
+  exit 1
+fi
+
+TW_API_KEY="${TEAMWORK_API_KEY:-}"
+DOMAIN="${TEAMWORK_DOMAIN:-}"
+if [[ -z "$TW_API_KEY" || -z "$DOMAIN" ]]; then
+  echo_red "Error: TEAMWORK_API_KEY and TEAMWORK_DOMAIN environment variables must be set"
+  exit 1
+fi
+
+MISSING_DEPS=()
+for dep in jq git docker ddev curl; do
+  command -v "$dep" &>/dev/null || MISSING_DEPS+=("$dep")
+done
+if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
+  echo_red "Error: missing dependencies: ${MISSING_DEPS[*]}"
+  exit 1
+fi
+
+# Default root: the folder holding the projects. Inside a project that is its
+# parent; outside one, the current folder if it has projects, else its parent.
+if [ -z "$ROOT" ]; then
+  if [ -n "${DDEV_APPROOT:-}" ]; then
+    ROOT="$(dirname "$DDEV_APPROOT")"
+  elif ls "$PWD"/*/.ddev/.env.anner &>/dev/null; then
+    ROOT="$PWD"
+  else
+    ROOT="$(dirname "$PWD")"
+  fi
+fi
+ROOT="${ROOT%/}"
+if [ ! -d "$ROOT" ]; then
+  echo_red "Error: projects root '$ROOT' is not a directory"
+  exit 1
+fi
+
+if [ ${#INPUTS[@]} -eq 0 ]; then
+  echo_yellow "Paste Teamwork card URLs or ids, empty line to finish:"
+  while IFS= read -r line && [ -n "$line" ]; do
+    INPUTS+=("$line")
+  done
+fi
+
+# Split pasted blobs on whitespace/commas, pull the task id out of each, dedupe.
+TASK_IDS=()
+for raw in "${INPUTS[@]}"; do
+  for tok in $(tr ',' ' ' <<<"$raw"); do
+    if [[ "$tok" =~ ([0-9]+)/?$ ]]; then
+      id="${BASH_REMATCH[1]}"
+      case " ${TASK_IDS[*]:-} " in *" $id "*) ;; *) TASK_IDS+=("$id") ;; esac
+    else
+      echo_yellow "Skipping '$tok': no task id in it"
+    fi
+  done
+done
+if [ ${#TASK_IDS[@]} -eq 0 ]; then
+  echo_red "Error: no Teamwork cards given"
+  exit 1
+fi
+
+# --- local checkout index: "<teamwork project id><TAB><dir>" -------------------
+INDEX=""
+for envf in "$ROOT"/*/.ddev/.env.anner; do
+  [ -f "$envf" ] || continue
+  pid=$(grep -E '^TEAMWORK_PROJECT_ID=' "$envf" | head -1 | cut -d= -f2 | tr -d "\"' ")
+  [ -n "$pid" ] && INDEX+="$pid"$'\t'"${envf%/.ddev/.env.anner}"$'\n'
+done
+if [ -z "$INDEX" ]; then
+  echo_red "Error: no checkouts with TEAMWORK_PROJECT_ID in .ddev/.env.anner under $ROOT"
+  echo_red "Point --root (or SA_RESPONSE_ROOT) at the folder holding your projects."
+  exit 1
+fi
+
+# --- resolve cards -------------------------------------------------------------
+# Parallel arrays, one entry per job (bash 3.2 friendly, no associative arrays).
+J_DIR=(); J_NAME=(); J_TASK=(); J_TITLE=(); J_PROJECT=(); J_MODE=(); J_NOTE=()
+RENOVATE_BRANCH="renovate/drupal-deps"
+SKIPPED=()
+# Every readable card, prepared or not, with its current assignees ("a,b").
+A_TASK=(); A_CURRENT=()
+
+ME_ID=""
+if $ASSIGN; then
+  ME_ID=$(tw_curl -s "https://${DOMAIN}/projects/api/v3/me.json" | jq -r '.person.id // empty' 2>/dev/null)
+  if [ -z "$ME_ID" ]; then
+    echo_red "Error: could not determine your Teamwork user id (use --no-assign to skip assigning)"
+    exit 1
+  fi
+fi
+
+echo_yellow "Resolving ${#TASK_IDS[@]} card(s) against checkouts in $ROOT ..."
+for id in "${TASK_IDS[@]}"; do
+  resp=$(tw_curl -s "https://${DOMAIN}/tasks/${id}.json")
+  title=$(jq -r '."todo-item".content // empty' <<<"$resp" 2>/dev/null)
+  pid=$(jq -r '."todo-item"."project-id" // empty' <<<"$resp" 2>/dev/null)
+  pname=$(jq -r '."todo-item"."project-name" // empty' <<<"$resp" 2>/dev/null)
+  if [ -z "$title" ] || [ -z "$pid" ]; then
+    SKIPPED+=("T-$id: could not read the card from Teamwork")
+    continue
+  fi
+  A_TASK+=("$id")
+  A_CURRENT+=("$(jq -r '."todo-item"."responsible-party-ids" // empty' <<<"$resp" 2>/dev/null)")
+
+  dirs=$(awk -F '\t' -v p="$pid" '$1 == p { print $2 }' <<<"$INDEX")
+  if [ -z "$dirs" ]; then
+    SKIPPED+=("T-$id ($pname): no local checkout with TEAMWORK_PROJECT_ID=$pid, try 'ddev glab-clone'")
+    continue
+  fi
+  if [ "$(wc -l <<<"$dirs")" -gt 1 ]; then
+    if command -v fzf &>/dev/null; then
+      dir=$(fzf --reverse --height=50% --header="T-$id ($pname) matches several checkouts" <<<"$dirs")
+    else
+      dir=""
+    fi
+    if [ -z "$dir" ]; then
+      SKIPPED+=("T-$id ($pname): several checkouts match, none picked")
+      continue
+    fi
+  else
+    dir="$dirs"
+  fi
+
+  # Renovate projects with a pending drupal-deps branch skip holdmybeer and
+  # QA Renovate's branch instead.
+  mode=hmb; note=""
+  if grep -qE '^RENOVATE_DASHBOARD_ID=.+' "$dir/.ddev/.env.anner"; then
+    if git -C "$dir" ls-remote --exit-code --heads origin "$RENOVATE_BRANCH" &>/dev/null; then
+      mode=renovate
+      if [ -n "$(git -C "$dir" rev-list "origin/$RENOVATE_BRANCH..$RENOVATE_BRANCH" 2>/dev/null)" ]; then
+        note="local commits on $RENOVATE_BRANCH will be dropped"
+      fi
+    else
+      note="no $RENOVATE_BRANCH on origin, using holdmybeer"
+    fi
+  fi
+  if [ "$mode" = hmb ] && [ ! -f "$dir/.ddev/commands/host/holdmybeer" ]; then
+    SKIPPED+=("T-$id ($pname): $(basename "$dir") has no holdmybeer, run 'ddev add-on get annertech/annertech-ddev' there")
+    continue
+  fi
+
+  # One card per checkout: holdmybeer leaves a project on one branch.
+  dup=""
+  for k in "${!J_DIR[@]}"; do
+    [ "${J_DIR[$k]}" = "$dir" ] && dup="T-${J_TASK[$k]}"
+  done
+  if [ -n "$dup" ]; then
+    SKIPPED+=("T-$id ($pname): $(basename "$dir") already taken by $dup")
+    continue
+  fi
+
+  J_DIR+=("$dir"); J_NAME+=("$(basename "$dir")"); J_TASK+=("$id")
+  J_TITLE+=("$title"); J_PROJECT+=("$pname"); J_MODE+=("$mode"); J_NOTE+=("$note")
+done
+
+# --- plan ----------------------------------------------------------------------
+echo ""
+echo -e "${BOLD}Plan${NC} (${#J_DIR[@]} project(s), $JOBS at a time)"
+for k in "${!J_DIR[@]}"; do
+  notes=""
+  [ "${J_MODE[$k]}" = renovate ] && notes+=" ${GREEN}[renovate QA]${NC}"
+  [ -n "${J_NOTE[$k]}" ] && notes+=" ${YELLOW}[${J_NOTE[$k]}]${NC}"
+  [ -n "$(git -C "${J_DIR[$k]}" status --porcelain 2>/dev/null)" ] && notes+=" ${YELLOW}[dirty, will be stashed]${NC}"
+  printf "  %-24s T-%-10s %s" "${J_NAME[$k]}" "${J_TASK[$k]}" "${J_TITLE[$k]:0:60}"
+  echo -e "$notes"
+done
+if [ ${#SKIPPED[@]} -gt 0 ]; then
+  echo ""
+  echo_yellow "Not prepared:"
+  for s in "${SKIPPED[@]}"; do echo "  $s"; done
+fi
+
+TO_ASSIGN=()
+if $ASSIGN; then
+  for a in "${!A_TASK[@]}"; do
+    case ",${A_CURRENT[$a]}," in *",$ME_ID,"*) ;; *) TO_ASSIGN+=("$a") ;; esac
+  done
+  echo ""
+  echo -e "${BOLD}Assign to you:${NC} ${#TO_ASSIGN[@]} card(s), $(( ${#A_TASK[@]} - ${#TO_ASSIGN[@]} )) already yours"
+fi
+echo ""
+
+[ ${#J_DIR[@]} -eq 0 ] && { echo_red "Nothing to prepare."; exit 1; }
+$DRY_RUN && { echo_yellow "Dry run, nothing started."; exit 0; }
+
+if ! docker info &>/dev/null; then
+  echo_red "Error: Docker is not running"
+  exit 1
+fi
+if ! $ASSUME_YES; then
+  read -r -p "Hold ${#J_DIR[@]} beers? [y/N] " answer
+  [[ "$answer" =~ ^[Yy] ]] || { echo "Aborted."; exit 0; }
+fi
+
+# --- assign --------------------------------------------------------------------
+# Adds you to the card's assignees; whoever was on it stays on it.
+for a in "${TO_ASSIGN[@]}"; do
+  ids="${A_CURRENT[$a]:+${A_CURRENT[$a]},}$ME_ID"
+  data=$(jq -n --arg ids "$ids" '{"todo-item": {"responsible-party-id": $ids}}')
+  code=$(tw_curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "Content-Type: application/json" -d "$data" \
+      "https://${DOMAIN}/tasks/${A_TASK[$a]}.json")
+  if [ "$code" = 200 ]; then
+    echo -e "  ${GREEN}✓${NC} T-${A_TASK[$a]} assigned to you"
+  else
+    echo_red "  ✗ T-${A_TASK[$a]} not assigned (HTTP $code), do it by hand"
+  fi
+done
+[ ${#TO_ASSIGN[@]} -gt 0 ] && echo ""
+
+# --- run -----------------------------------------------------------------------
+RUN_DIR="/tmp/sa-response-${USER:-$(id -un)}/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUN_DIR"
+RUN_START=$(date +%s)
+
+strip_ansi() { sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$@"; }
+
+# Same output as holdmybeer's run(): "  label...  ✓", the command's own output
+# only on failure, so the board can read the current step from the log.
+step() { # <label> <command...>
+  local label="$1" out rc
+  shift
+  printf "  %-50s" "$label..."
+  out=$("$@" 2>&1); rc=$?
+  if [ $rc -eq 0 ]; then
+    echo " ✓"
+  else
+    echo " ✗"
+    echo "$out"
+    exit $rc
+  fi
+}
+
+# QA Renovate's branch: origin's copy wins over whatever is local. Updates can
+# change config, so run them on the live DB and export what they changed.
+# Never cim/deploy here: importing the branch's config would wipe exactly the
+# changes we are trying to capture.
+renovate_qa() {
+  step "Stashing any uncommitted local changes"  git stash
+  step "Fetching $RENOVATE_BRANCH"                git fetch origin "$RENOVATE_BRANCH"
+  step "Resetting $RENOVATE_BRANCH to origin"     git checkout -B "$RENOVATE_BRANCH" "origin/$RENOVATE_BRANCH"
+  step "Starting DDEV"                            ddev start
+  step "Installing composer dependencies"         ddev composer install
+  step "Pulling database from remote environment" ddev remote-db
+  step "Running database updates (drush updb)"    ddev drush updb -y
+  step "Exporting config from database (drush cex)" ddev drush cex -y
+  ddev drush uli || true
+
+  # One-time login on the branch's Upsun environment too, so QA can compare.
+  # Kept out of the log ($s comes from worker), the DDEV login is read from it.
+  # Not fatal: the environment may not be active.
+  local project_id
+  project_id=$(grep -ohE 'PLATFORM_PROJECT=[A-Za-z0-9]+' .ddev/config*.yaml 2>/dev/null | head -1 | cut -d= -f2)
+  printf "  %-50s" "Getting Upsun login for $RENOVATE_BRANCH..."
+  ddev exec upsun drush uli ${project_id:+--project="$project_id"} -e "$RENOVATE_BRANCH" 2>&1 \
+    | strip_ansi | grep -oE 'https?://[^ ]+/user/reset/[^ ]+' | tail -1 > "$s.upsun_uli"
+  if [ -s "$s.upsun_uli" ]; then echo " ✓"; else echo " ✗"; fi
+}
+
+# One project, holdmybeer or Renovate QA. State goes to files in RUN_DIR so
+# the board can read it.
+worker() { # <job index>
+  local k="$1" s="$RUN_DIR/$1" rc
+  (
+    cd "${J_DIR[$k]}" || exit 1
+    # Do not leak the calling project's DDEV context into the other projects.
+    unset DDEV_APPROOT DDEV_DOCROOT DDEV_PROJECT DDEV_SITENAME DDEV_HOSTNAME DDEV_PRIMARY_URL IS_DDEV_PROJECT
+    export DDEV_NONINTERACTIVE=true
+    if [ "${J_MODE[$k]}" = renovate ]; then
+      renovate_qa
+    else
+      ddev holdmybeer "https://${DOMAIN}/app/tasks/${J_TASK[$k]}"
+    fi
+  ) > "$s.log" 2>&1 < /dev/null
+  rc=$?
+
+  strip_ansi "$s.log" | grep -oE 'https?://[^ ]+/user/reset/[^ ]+' | tail -1 > "$s.uli"
+  # Config left behind by cex (changed or new .yml, .ddev aside): these
+  # projects need a config commit. The tree was stashed first, so it is all ours.
+  git -C "${J_DIR[$k]}" status --porcelain --untracked-files=all -- . ':!.ddev' 2>/dev/null \
+    | cut -c4- | grep -E '\.yml$' > "$s.config"
+  git -C "${J_DIR[$k]}" rev-parse --abbrev-ref HEAD > "$s.branch" 2>/dev/null
+
+  # Renovate's open MR for the branch, glab resolves the project from origin.
+  if [ "${J_MODE[$k]}" = renovate ] && command -v glab &>/dev/null; then
+    (cd "${J_DIR[$k]}" && glab api "projects/:id/merge_requests?state=opened&source_branch=${RENOVATE_BRANCH//\//%2F}" 2>/dev/null) \
+      | jq -r '.[0].web_url // empty' > "$s.mr" 2>/dev/null
+  fi
+
+  date +%s > "$s.end"
+  if [ $rc -eq 0 ]; then echo ok > "$s.state"; else echo fail > "$s.state"; fi
+}
+
+PIDS=()
+cleanup() {
+  echo ""
+  echo_red "Stopping running jobs..."
+  for p in "${PIDS[@]:-}"; do
+    [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null
+  done
+  echo_yellow "Logs: $RUN_DIR"
+  echo_yellow "Projects stopped mid-import need 'ddev remote-db' again."
+  exit 130
+}
+trap cleanup INT TERM
+
+# Each background job gets its own process group, so Ctrl+C can take down the
+# whole tree (ddev pull included) instead of orphaning it.
+set -m
+
+fmt_secs() { printf '%dm%02ds' $(( $1 / 60 )) $(( $1 % 60 )); }
+
+# Current step of a running job: the last holdmybeer step label in its log.
+current_step() { # <job index>
+  local s="$RUN_DIR/$1"
+  strip_ansi "$s.log" 2>/dev/null | tr '\r' '\n' | grep -oE '^  [A-Z][^.]*\.\.\.' | tail -1 | sed 's/^  //; s/\.\.\.$//'
+}
+
+TTY=false; [ -t 1 ] && TTY=true
+BOARD_LINES=0
+
+draw_board() {
+  local k s state now el step line out=""
+  now=$(date +%s)
+  for k in "${!J_DIR[@]}"; do
+    s="$RUN_DIR/$k"
+    state=$(cat "$s.state" 2>/dev/null || echo queued)
+    case "$state" in
+      queued)  line="${DIM}  ·  %-24s queued${NC}" ;;
+      running) el=$(( now - $(cat "$s.start") ))
+               step=$(current_step "$k")
+               line="${YELLOW}  ▶  %-24s $(fmt_secs "$el")  ${step:-starting}${NC}" ;;
+      ok)      el=$(( $(cat "$s.end") - $(cat "$s.start") ))
+               step=$(cat "$s.config" 2>/dev/null | grep -c .)
+               [ "${step:-0}" -gt 0 ] && step="$step config file(s) changed" || step=""
+               line="${GREEN}  ✓  %-24s $(fmt_secs "$el")  ready${step:+, $step}${NC}" ;;
+      fail)    el=$(( $(cat "$s.end") - $(cat "$s.start") ))
+               line="${RED}  ✗  %-24s $(fmt_secs "$el")  failed at: $(current_step "$k")${NC}" ;;
+    esac
+    out+="$(printf "$line" "${J_NAME[$k]}")\033[K\n"
+  done
+  out+="  ${DIM}$(fmt_secs $(( now - RUN_START ))) elapsed, logs in $RUN_DIR${NC}\033[K\n"
+  [ "$BOARD_LINES" -gt 0 ] && printf '\033[%dA' "$BOARD_LINES"
+  printf "%b" "$out"
+  BOARD_LINES=$(( ${#J_DIR[@]} + 1 ))
+}
+
+echo_green "Holding ${#J_DIR[@]} beers 🍺 (Ctrl+C stops everything)"
+# The steps each kind of job runs, only for the kinds in this run. Keep in
+# step with renovate_qa() and holdmybeer.
+case " ${J_MODE[*]} " in *" renovate "*)
+  echo -e "  ${BOLD}Renovate QA:${NC} git stash -> git fetch $RENOVATE_BRANCH -> reset to origin -> ddev start -> composer install -> remote-db -> drush updb -> drush cex -> drush uli -> upsun drush uli" ;;
+esac
+case " ${J_MODE[*]} " in *" hmb "*)
+  echo -e "  ${BOLD}holdmybeer:${NC}  git stash -> git pull main/master -> branch from card -> ddev start -> remote-db -> drush cex -> drush uli" ;;
+esac
+echo ""
+
+next=0
+LAST_SEEN=""
+while :; do
+  running=0; done_count=0
+  for k in "${!J_DIR[@]}"; do
+    case "$(cat "$RUN_DIR/$k.state" 2>/dev/null)" in
+      running) running=$((running + 1)) ;;
+      ok|fail) done_count=$((done_count + 1)) ;;
+    esac
+  done
+  while [ "$running" -lt "$JOBS" ] && [ "$next" -lt "${#J_DIR[@]}" ]; do
+    date +%s > "$RUN_DIR/$next.start"
+    echo running > "$RUN_DIR/$next.state"
+    worker "$next" &
+    PIDS+=("$!")
+    next=$((next + 1)); running=$((running + 1))
+  done
+
+  if $TTY; then
+    draw_board
+  else
+    # No terminal: print a line whenever a job finishes.
+    for k in "${!J_DIR[@]}"; do
+      st=$(cat "$RUN_DIR/$k.state" 2>/dev/null)
+      case "$st" in ok|fail)
+        case "$LAST_SEEN" in *"|$k|"*) ;; *) echo "${J_NAME[$k]}: $st"; LAST_SEEN+="|$k|" ;; esac ;;
+      esac
+    done
+  fi
+
+  [ "$done_count" -eq "${#J_DIR[@]}" ] && break
+  sleep 1
+done
+wait 2>/dev/null
+trap - INT TERM
+
+# --- summary -------------------------------------------------------------------
+SUMMARY="$RUN_DIR/summary.md"
+ok=0; failed=0
+{
+  echo "# SA response $(date '+%Y-%m-%d %H:%M')"
+  echo ""
+  echo "| Card | Project | Branch | MR | Status | Config changed | Upsun | DDEV |"
+  echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  for k in "${!J_DIR[@]}"; do
+    s="$RUN_DIR/$k"
+    st=$(cat "$s.state")
+    echo "| [T-${J_TASK[$k]}](https://${DOMAIN}/app/tasks/${J_TASK[$k]}) ${J_TITLE[$k]} | ${J_NAME[$k]} | \`$(cat "$s.branch" 2>/dev/null)\` | $(cat "$s.mr" 2>/dev/null) | $st | $(cat "$s.config" 2>/dev/null | grep -c .) | $(cat "$s.upsun_uli" 2>/dev/null) | $(cat "$s.uli" 2>/dev/null) |"
+  done
+  for k in "${!J_DIR[@]}"; do
+    [ -s "$RUN_DIR/$k.config" ] || continue
+    echo ""
+    echo "## ${J_NAME[$k]}: config to commit"
+    echo ""
+    sed 's/^/- `/; s/$/`/' "$RUN_DIR/$k.config"
+  done
+  if [ ${#SKIPPED[@]} -gt 0 ]; then
+    echo ""
+    echo "## Not prepared"
+    echo ""
+    for s in "${SKIPPED[@]}"; do echo "- $s"; done
+  fi
+} > "$SUMMARY"
+
+# One box per project: card, branch, MR, dir, upsun, ddev, then config.
+row() { printf "  │ %-7s %b\n" "$1" "$2"; }
+
+echo ""
+for k in "${!J_DIR[@]}"; do
+  s="$RUN_DIR/$k"
+  if [ "$(cat "$s.state")" = ok ]; then
+    ok=$((ok + 1))
+    echo -e "  ┌─ ${GREEN}${BOLD}${J_NAME[$k]}${NC} ${GREEN}✓ ready${NC}"
+  else
+    failed=$((failed + 1))
+    echo -e "  ┌─ ${RED}${BOLD}${J_NAME[$k]}${NC} ${RED}✗ failed${NC}"
+  fi
+  row card "https://${DOMAIN}/app/tasks/${J_TASK[$k]}"
+  row branch "$(cat "$s.branch" 2>/dev/null)"
+  if [ "${J_MODE[$k]}" = renovate ]; then
+    if [ -s "$s.mr" ]; then row MR "$(cat "$s.mr")"; else row MR "${YELLOW}no open MR for $RENOVATE_BRANCH${NC}"; fi
+  fi
+  row dir "cd ${J_DIR[$k]}"
+
+  if [ "$(cat "$s.state")" = ok ]; then
+    if [ "${J_MODE[$k]}" = renovate ]; then
+      if [ -s "$s.upsun_uli" ]; then
+        row upsun "$(cat "$s.upsun_uli")"
+      else
+        row upsun "${YELLOW}no login, is $RENOVATE_BRANCH active on Upsun?${NC}"
+      fi
+    fi
+    [ -s "$s.uli" ] && row ddev "$(cat "$s.uli")"
+    if [ -s "$s.config" ]; then
+      row config "${YELLOW}$(grep -c . "$s.config") file(s) changed, commit them:${NC}"
+      head -5 "$s.config" | while IFS= read -r f; do row "" "  $f"; done
+      [ "$(grep -c . "$s.config")" -gt 5 ] && row "" "  ... full list in $SUMMARY"
+    else
+      row config "${BOLD}no config changes${NC}"
+    fi
+  else
+    row log "$s.log"
+    strip_ansi "$s.log" | tr '\r' '\n' | grep -v '^\s*$' | tail -5 | while IFS= read -r l; do row "" "$l"; done
+  fi
+  echo "  └─"
+done
+
+ELAPSED=$(( $(date +%s) - RUN_START ))
+echo ""
+echo_green "$ok ready, $failed failed, ${#SKIPPED[@]} not prepared, in $(fmt_secs "$ELAPSED")."
+echo_yellow "Summary: $SUMMARY"
+
+# Tap on the shoulder, you were doing something else meanwhile.
+msg="$ok ready, $failed failed in $(fmt_secs "$ELAPSED")"
+if command -v notify-send &>/dev/null; then
+  notify-send "SA response done" "$msg" 2>/dev/null
+elif command -v osascript &>/dev/null; then
+  osascript -e "display notification \"$msg\" with title \"SA response done\"" 2>/dev/null
+fi
+printf '\a'
+
+[ "$failed" -eq 0 ]

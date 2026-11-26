@@ -1,0 +1,46 @@
+# Details about the install.yaml file are at https://ddev.readthedocs.io/en/stable/users/extend/additional-services/#sections-and-features-of-ddev-get-add-on-installyaml
+#
+# Global-only add-on: everything lands in ~/.ddev, nothing in the project.
+# Run `ddev add-on get` from any DDEV project, the commands then work everywhere.
+
+name: annertech-ddev-globals
+
+# Nothing goes into the project's .ddev directory.
+project_files: []
+
+# Copied into ~/.ddev. Each file carries #ddev-generated so a later
+# `ddev add-on get` can replace it, and #annertech-globals for removal.
+global_files:
+  - commands/host/sa-response
+
+ddev_version_constraint: '>= v1.25.0'
+
+post_install_actions:
+  - |
+    #ddev-nodisplay
+    #ddev-description:Checking global command dependencies
+    missing=""
+    for dep in jq git curl; do
+      command -v "${dep}" >/dev/null 2>&1 || missing="${missing} ${dep}"
+    done
+    if [ -n "${missing}" ]; then
+      echo "NOTE: missing on this machine:${missing}. sa-response needs them."
+    fi
+    if [ -z "${TEAMWORK_API_KEY:-}" ] || [ -z "${TEAMWORK_DOMAIN:-}" ]; then
+      echo "NOTE: set TEAMWORK_API_KEY and TEAMWORK_DOMAIN in your shell profile for sa-response."
+    fi
+
+# global_files carrying #ddev-generated are removed by DDEV itself. This
+# catches files dropped from global_files in later versions.
+removal_actions:
+  - |
+    #ddev-nodisplay
+    #ddev-description:Removing global files tagged with #annertech-globals
+    for dir in "${HOME}/.ddev/commands/host" "${HOME}/.ddev/commands/web"; do
+      [ -d "${dir}" ] || continue
+      for file in "${dir}"/*; do
+        if [ -f "${file}" ] && grep -q '^#annertech-globals$' "${file}"; then
+          rm -f "${file}"
+        fi
+      done
+    done
